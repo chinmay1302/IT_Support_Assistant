@@ -1,3 +1,4 @@
 .env
+tickets/
 __pycache__/
 *.py[cod]

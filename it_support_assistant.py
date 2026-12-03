@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import re
 import sys
+import threading
 
 
 @dataclass(frozen=True)
@@ -62,16 +63,25 @@ WIFI_RESPONSE = (
 )
 
 _ticket_number = 1001
+_ticket_lock = threading.Lock()
 TICKETS = []
 
 
-def create_it_ticket(issue: str, priority: str) -> str:
+def create_it_ticket(
+    issue: str,
+    priority: str,
+    *,
+    minimum_number: int | None = None,
+) -> str:
     """Create a mock IT ticket and return its confirmation."""
     global _ticket_number
-    ticket_id = f"IT-{_ticket_number}"
-    _ticket_number += 1
-    TICKETS.append({"id": ticket_id, "issue": issue, "priority": priority})
-    return f"Ticket {ticket_id} created successfully (priority: {priority})"
+    with _ticket_lock:
+        if minimum_number is not None:
+            _ticket_number = max(_ticket_number, minimum_number)
+        ticket_id = f"IT-{_ticket_number}"
+        _ticket_number += 1
+        TICKETS.append({"id": ticket_id, "issue": issue, "priority": priority})
+        return f"Ticket {ticket_id} created successfully (priority: {priority})"
 
 
 def _normalize(text: str) -> str:
@@ -120,18 +130,21 @@ def _requires_escalation(question: str, policy: Policy):
     return False, "", "normal"
 
 
-def _escalate(question, topic, reason, response, priority, tool_reason):
-    return {
+def _escalate(question, topic, reason, response, priority, tool_reason, create_ticket=True):
+    result = {
         "status": "ESCALATE",
         "topic": topic,
         "reason": reason,
         "response": response,
-        "ticket": create_it_ticket(question, priority),
+        "priority": priority,
         "tool_reason": tool_reason,
     }
+    if create_ticket:
+        result["ticket"] = create_it_ticket(question, priority)
+    return result
 
 
-def handle_question(question: str) -> dict:
+def handle_question(question: str, *, create_ticket: bool = True) -> dict:
     """Search the knowledge base, decide whether to answer, and call tools."""
     normalized = _normalize(question)
     matches = search_knowledge_base(question)
@@ -143,21 +156,31 @@ def handle_question(question: str) -> dict:
         else:
             response = UNKNOWN_RESPONSE
             reason = "The knowledge base does not contain enough information to answer."
-        return _escalate(question, "Not found", reason, response, "normal",
-                         "A ticket was created because no verified policy matched.")
+        return _escalate(
+            question, "Not found", reason, response, "normal",
+            "A ticket was created because no verified policy matched.",
+            create_ticket,
+        )
 
     if len(matches) > 1 and matches[0][0] == matches[1][0]:
         topics = ", ".join(p.topic for s, p in matches if s == matches[0][0])
-        return _escalate(question, "Multiple topics", f"The question matched several policies: {topics}.",
-                         UNKNOWN_RESPONSE, "normal",
-                         "A ticket was created because the request is ambiguous and I should not guess.")
+        return _escalate(
+            question, "Multiple topics",
+            f"The question matched several policies: {topics}.",
+            UNKNOWN_RESPONSE, "normal",
+            "A ticket was created because the request is ambiguous and I should not guess.",
+            create_ticket,
+        )
 
     policy = matches[0][1]
     needs_escalation, reason, priority = _requires_escalation(question, policy)
     if needs_escalation:
-        return _escalate(question, policy.topic, reason, policy.response, priority,
-                         "A ticket was created because this issue needs IT approval "
-                         "or direct Helpdesk assistance.")
+        return _escalate(
+            question, policy.topic, reason, policy.response, priority,
+            "A ticket was created because this issue needs IT approval "
+            "or direct Helpdesk assistance.",
+            create_ticket,
+        )
 
     return {"status": "ANSWER", "topic": policy.topic, "response": policy.response}
 

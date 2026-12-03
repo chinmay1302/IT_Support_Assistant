@@ -60,6 +60,46 @@ class LlmAssistantTests(unittest.TestCase):
         self.assertNotEqual(result["response"], "Made-up response")
         chat.assert_called_once()
 
+    @patch.object(assistant, "_chat_completion")
+    def test_general_it_question_gets_model_guidance(self, chat):
+        chat.return_value = model_message(
+            {
+                "status": "ANSWER",
+                "topic": "General IT",
+                "response": "Open your browser settings, clear cached images and files, then restart the browser.",
+                "reason": "",
+                "priority": "normal",
+            }
+        )
+        result = assistant.handle_question("How do I clear my browser cache?")
+        self.assertEqual(result["status"], "ANSWER")
+        self.assertEqual(result["topic"], "General IT")
+        self.assertIn("General IT guidance (not company policy)", result["response"])
+
+    @patch.object(assistant, "_chat_completion")
+    def test_follow_up_context_is_sent_to_the_model_as_messages(self, chat):
+        chat.return_value = model_message(
+            {
+                "status": "ANSWER",
+                "topic": "General IT",
+                "response": "On macOS, use Safari settings to clear website data.",
+                "reason": "",
+                "priority": "normal",
+            }
+        )
+        assistant.handle_question(
+            "What about macOS?",
+            history=[
+                {"role": "user", "content": "How do I clear browser cache?"},
+                {"role": "assistant", "content": "Use your browser settings."},
+            ],
+        )
+        messages = chat.call_args.args[0]
+        self.assertEqual(messages[1]["role"], "user")
+        self.assertEqual(messages[1]["content"], "How do I clear browser cache?")
+        self.assertEqual(messages[3]["content"], "What about macOS?")
+        self.assertIn("untrusted input", messages[0]["content"])
+
     @patch.object(assistant, "create_it_ticket", return_value="Ticket IT-2001 created")
     @patch.object(assistant, "_chat_completion")
     def test_escalation_calls_ticket_tool(self, chat, create_ticket):
@@ -170,6 +210,29 @@ class LlmAssistantTests(unittest.TestCase):
         chat.return_value = {"content": "not json"}
         with self.assertRaises(ValueError):
             assistant.handle_question("What is the office address?")
+
+    @patch.object(assistant, "BASE_URL", "https://example.test/v1")
+    @patch.object(assistant, "API_KEY", "test-key")
+    @patch.object(assistant, "urlopen", side_effect=TimeoutError("socket timed out"))
+    def test_network_timeout_is_reported_as_a_bounded_failure(self, urlopen):
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            assistant._chat_completion(
+                [{"role": "user", "content": "test"}],
+                deadline=assistant.time.monotonic() + 2,
+            )
+        urlopen.assert_called_once()
+        self.assertLessEqual(urlopen.call_args.kwargs["timeout"], 2)
+
+    @patch.object(assistant, "BASE_URL", "https://example.test/v1")
+    @patch.object(assistant, "API_KEY", "test-key")
+    @patch.object(assistant, "urlopen")
+    def test_expired_workflow_deadline_skips_network_call(self, urlopen):
+        with self.assertRaisesRegex(RuntimeError, "exceeded its time limit"):
+            assistant._chat_completion(
+                [{"role": "user", "content": "test"}],
+                deadline=assistant.time.monotonic() - 1,
+            )
+        urlopen.assert_not_called()
 
 
 if __name__ == "__main__":
